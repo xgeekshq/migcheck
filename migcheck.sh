@@ -241,8 +241,29 @@ def dhcp target 'Guest uses DHCP'
 cmd_dhcp() {
   ip -4 -o addr show scope global
 }
-# "dynamic" in ip addr = the address came from DHCP.
-proc_dhcp() { awk '{split($4, a, "/"); printf "%-12s | %-16s | DHCP %s\n", $2, a[1], (($0 ~ / dynamic /) ? "True" : "False")}'; }
+# Azure DHCP leases are practically infinite, so the kernel installs the address with valid_lft forever
+# and ip addr prints no "dynamic": the flag alone reads a DHCP address as static. The interface's
+# config or a lease file decides first; the flag is the fallback.
+dhcp_source() {
+  local i=$1 c f
+  grep -qsiE "^BOOTPROTO=[\"']?dhcp" "/etc/sysconfig/network-scripts/ifcfg-$i" && { echo ifcfg; return; }
+  if command -v nmcli >/dev/null 2>&1; then
+    c=$(nmcli -g GENERAL.CONNECTION device show "$i" 2>/dev/null)
+    [ -n "$c" ] && [ "$(nmcli -g ipv4.method connection show "$c" 2>/dev/null)" = auto ] && { echo NetworkManager; return; }
+  fi
+  for f in /var/lib/dhclient/*"$i"* /var/lib/dhcp/*"$i"* /var/lib/NetworkManager/*"$i"*.lease \
+           "/run/systemd/netif/leases/$(cat "/sys/class/net/$i/ifindex" 2>/dev/null)"; do
+    [ -f "$f" ] && { echo lease; return; }
+  done
+}
+proc_dhcp() {
+  local i a rest how
+  while read -r _ i _ a rest; do
+    how=$(dhcp_source "$i")
+    [ -z "$how" ] && case " $rest " in *" dynamic "*) how=flag ;; esac
+    printf '%-12s | %-16s | DHCP %s\n' "$i" "${a%/*}" "$([ -n "$how" ] && echo "True ($how)" || echo False)"
+  done
+}
 judge_dhcp() {
   if ! res target dhcp | grep -q .; then line FAIL dhcp 'no IPv4 address found'
   elif res target dhcp | grep -q 'DHCP False$'; then rule FAIL dhcp "static IP, Azure gives the IP by DHCP: $(res target dhcp | grep 'DHCP False$' | join ', ')" dhcp
