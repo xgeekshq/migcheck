@@ -37,14 +37,20 @@ the test VM then boots with the script and the AVS results already on its disk.
 Summary: PASS / DIFF = compared with AVS, OK / FAIL = rule on the test VM alone, INFO = shown only.
 Differences expected after the move (VMware -> Azure, isolated test network) are listed as
 "~ expected" in the report and do not count as DIFF.
+
+Cutover: run "source" again shortly before it, then  target -Cutover  on the migrated VM. The VM is
+then on the production network, so domain controller, DNS, time and activation errors count again,
+and domain, time sync and blocked outbound become OK/FAIL. "target -Cutover" records the mode in
+target\, so a later "compare" keeps it.
 #>
 param(
     [Parameter(Position = 0)][ValidateSet('source', 'target', 'compare', 'show')][string]$Mode,
     [Parameter(Position = 1)][string]$Name,
     [string]$Root = 'C:\migcheck',
-    [string[]]$Peers
+    [string[]]$Peers,
+    [switch]$Cutover
 )
-if (-not $Mode) { 'Usage: migcheck.ps1 source | target [-Peers host:port,...] | compare | show [check]'; exit 1 }
+if (-not $Mode) { 'Usage: migcheck.ps1 source | target [-Peers host:port,...] [-Cutover] | compare [-Cutover] | show [check]'; exit 1 }
 # powershell -File passes "a,b" as one string, not an array.
 $Peers = @($Peers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
@@ -52,14 +58,15 @@ $Peers = @($Peers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ 
 # and in the isolated test VNet there is no domain controller.
 $Move = 'VMware|VMTools|VGAuth|vm3dservice|vmStatsProvider|WindowsAzureGuestAgent|RdAgent|Windows Azure|himds|arcproxy|Azure Arc|Hybrid Instance|Guest Configuration|gc_|Azure Connected Machine|vmic|Hyper-V'
 # No DC, and no KMS for Windows activation (Security-SPP), in the isolated test network.
+$NoDC = 'NETLOGON|GroupPolicy|Time-Service|DNS-Client|Kerberos|Security-SPP'
 # EventLog 6008: the test VM boots from a replica of a running disk, so Windows logs an unexpected shutdown.
-$NoDC = 'NETLOGON|GroupPolicy|Time-Service|DNS-Client|Kerberos|Security-SPP|EventLog 6008'
+$Unclean = 'EventLog 6008'
 # Services that start on demand (Manual, delayed or trigger start) run or not depending on the minutes
 # before the snapshot, so a difference in them is listed but does not count. Plain Automatic ones count.
 $OnDemand = '\|\s*(Manual|Disabled|Auto-Delayed|Auto-Trigger|Manual-Trigger)\s*\|'
 $Expected = @{
     ports = $Move; services = "$Move|$OnDemand"; autostop = "$Move|$OnDemand"; tasks = $Move
-    syserr = "$Move|$NoDC"; apperr = "$Move|$NoDC"
+    syserr = "$Move|$NoDC|$Unclean"; apperr = "$Move|$NoDC|$Unclean"
 }
 $PerUser = '_[0-9a-f]{4,}$'   # per-user services (name ending _1a2b3c4d) only run while someone is logged on
 
@@ -314,7 +321,11 @@ Def @{
     }
     Process = { param($raw) $raw | Select-String '^(Source|Last Successful Sync Time):' | ForEach-Object { $_.Line.Trim() } }
     File    = 'timesrc'
-    Judge   = { $ts = @(Res target timesrc); Rule INFO timesrc ($ts -join ', ') $ts }
+    Judge   = {
+        $ts = @(Res target timesrc)
+        if (-not $script:Cutover) { Rule INFO timesrc ($ts -join ', ') $ts }
+        elseif (-not $ts.Count -or $ts -match 'Local CMOS Clock|Free-running|unspecified') { Rule FAIL timesrc ('not synchronized: ' + ($ts -join ', ')) $ts }
+        else { Rule OK timesrc ($ts -join ', ') $ts } }
 }
 
 Def @{
@@ -395,7 +406,8 @@ Def @{
     File    = 'svcacct'
     Judge   = {
         $sa = @(Res target svcacct)
-        if ($sa.Count) { Rule INFO svcacct ('{0} on domain accounts, fail without DC: {1}' -f $sa.Count, (($sa | ForEach-Object { ($_ -split '\|')[0].Trim() }) -join ', ')) $sa }
+        $why = if ($script:Cutover) { 'need the DC' } else { 'fail without DC' }
+        if ($sa.Count) { Rule INFO svcacct ('{0} on domain accounts, {1}: {2}' -f $sa.Count, $why, (($sa | ForEach-Object { ($_ -split '\|')[0].Trim() }) -join ', ')) $sa }
         else { Line OK svcacct 'none on domain accounts' } }
 }
 
@@ -484,8 +496,9 @@ Def @{
             elseif ($_.RemotePort -lt 49152) { 'out | {0}:{1}' -f $_.RemoteAddress, $_.RemotePort }
             else { 'out | {0}' -f $_.RemoteAddress } } }
     File    = 'sessions'
-    # Peers outside the test set always vanish in the isolated VNet, so a difference is shown, not failed.
-    Judge   = { Check sessions -InfoOnly }
+    # Peers outside the test set always vanish in the isolated VNet, so in a test a difference is shown,
+    # not failed. After cutover an outbound peer gone from AVS counts; inbound lines are shown only.
+    Judge   = { if ($script:Cutover) { Check sessions -GoneOnly -MatchLine } else { Check sessions -InfoOnly } }
 }
 
 Def @{
@@ -497,7 +510,7 @@ Def @{
     File    = 'synsent'
     Judge   = {
         $ss = @(Res target synsent)
-        if ($ss.Count) { Rule INFO synsent ('{0} blocked: {1}' -f $ss.Count, ($ss -join ', ')) $ss } else { Line OK synsent 'no blocked outbound' } }
+        if ($ss.Count) { Rule $(if ($script:Cutover) { 'FAIL' } else { 'INFO' }) synsent ('{0} blocked: {1}' -f $ss.Count, ($ss -join ', ')) $ss } else { Line OK synsent 'no blocked outbound' } }
 }
 
 Def @{
@@ -537,9 +550,16 @@ Def @{
     Command = {
         nltest "/sc_query:$((Get-CimInstance Win32_ComputerSystem).Domain)" 2>&1
     }
-    Process = { param($raw) $raw | Select-String 'Status =' | ForEach-Object { $_.Line.Trim() } }
+    # On a workgroup server nltest fails too, so the join state decides first.
+    Process = { param($raw)
+        if (-not (Get-CimInstance Win32_ComputerSystem).PartOfDomain) { 'not domain-joined' }
+        else { $raw | Select-String 'Status =' | ForEach-Object { $_.Line.Trim() } } }
     File    = 'domain'
-    Judge   = { $dm = @(Res target domain); Rule INFO domain ('secure channel: ' + ($dm -join ', ')) $dm }
+    Judge   = {
+        $dm = @(Res target domain)
+        if (-not $script:Cutover) { Rule INFO domain ('secure channel: ' + ($dm -join ', ')) $dm }
+        elseif ($dm -contains 'not domain-joined' -or ($dm -match 'NERR_Success' -and -not ($dm -match 'failed'))) { Rule OK domain ($dm -join ', ') $dm }
+        else { Rule FAIL domain ('secure channel: ' + ($dm -join ', ')) $dm } }
 }
 
 Def @{
@@ -605,6 +625,7 @@ function Collect($side) {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
     Save elevated "$admin"
+    if ($side -eq 'target' -and $Cutover) { Save cutover 'True' }
 
     foreach ($chk in $Checks) {
         if ($chk.Side -eq 'target' -and $side -ne 'target') { continue }
@@ -625,6 +646,12 @@ function Compare-All {
     if (-not (Test-Path (Join-Path $Root 'target'))) { "No $Root\target yet: run target first."; exit 1 }
     # collected.txt is written last, so an interrupted or empty source\ also counts as no AVS results.
     $script:Solo = -not (Has source collected)
+    $script:Cutover = $Cutover -or (Res target cutover) -eq 'True'
+    if ($script:Cutover) {
+        foreach ($k in 'syserr', 'apperr') { $Expected[$k] = "$Move|$Unclean" }
+        # Inbound lines include the admin's own RDP session on AVS, gone when target runs from Run Command.
+        $Expected['sessions'] = '^in '
+    }
     $script:NotCol = New-Object System.Collections.Generic.List[string]
     $script:Look = New-Object System.Collections.Generic.List[string]
     $script:Partial = (Res source elevated) -eq 'False'
@@ -646,6 +673,7 @@ function Compare-All {
         $legend = 'PASS/DIFF = compared with AVS, OK/FAIL = rule on the test VM, INFO = shown only, ~ expected = normal after the move'
         $badTag = '^(DIFF|FAIL|MISS|ERR)\s'
     }
+    if ($script:Cutover) { $head += 'cutover: production network, so domain, DNS, time and activation errors count' }
     $counts = @($Sum) | ForEach-Object { ($_ -split ' ')[0] } | Group-Object | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name }
     $bad = @(@($Sum) | Where-Object { $_ -match $badTag -or ($_ -match '^INFO\s+(\S+)' -and $Look -contains $Matches[1]) } | ForEach-Object { ($_ -split '\s+')[1] })
     # Without a baseline nothing can be called "all good".
