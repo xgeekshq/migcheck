@@ -23,6 +23,9 @@ or for digging into a line of the migcheck report.
 Legend
   Look at : what to read in the output
   Azure   : what is normal on the Azure copy, and what is a problem
+  Cutover : what changes after the cutover, when the VM is on the production
+            network: failures the test excuses (no domain controller, DNS, time
+            or KMS) are real problems then. Script: target -Cutover
 
 
 PLATFORM
@@ -130,6 +133,8 @@ Look at: Source and Last Successful Sync Time.
 Azure  : Source "VM IC Time Synchronization Provider" (time from the Azure host) is
          normal. Check the clock is right (compare with your own). Sync with a domain
          controller failing is normal in the isolated test network.
+Cutover: a real Source (domain controller, time server or the VM IC provider), not
+         "Local CMOS Clock" or "Free-running System Clock", and a recent sync time.
 
 
 NETWORK
@@ -282,6 +287,7 @@ dependency map), as server:port.
 Look at: Open column. A closed port takes about 20 seconds to answer False.
 Azure  : True for every tier that is in the same test. False to a tier outside
          the test is expected (isolated network).
+Cutover: True for every tier and dependency.
 
 
 21. ESTABLISHED CONNECTIONS BETWEEN TIERS
@@ -291,6 +297,7 @@ Azure  : True for every tier that is in the same test. False to a tier outside
 Look at: RemoteAddress and RemotePort = who this VM is talking to right now.
 Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
          (domain controllers, other apps) disappear: that is expected.
+Cutover: every outbound peer AVS had. Inbound clients may take a while to come back.
 
 
 22. BLOCKED OUTBOUND ATTEMPTS
@@ -300,6 +307,7 @@ Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
 Look at: RemoteAddress and RemotePort the VM tries to reach and cannot.
 Azure  : destinations outside the test = expected. Inside the test = a problem
          (firewall, NSG or wrong IP).
+Cutover: none. Any line is a missing NSG rule, route or firewall opening.
 
 
 APPLICATION
@@ -334,3 +342,4 @@ Look at: the Status line.
 AVS    : Status = 0 0x0 NERR_Success.
 Azure  : an error such as ERROR_NO_LOGON_SERVERS. Expected: there is no domain
          controller in the test. Record it, it is not a defect.
+Cutover: NERR_Success on a domain member.

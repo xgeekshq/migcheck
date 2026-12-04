@@ -30,6 +30,26 @@ cd /home/<user>/migcheck && bash migcheck.sh target --peers 10.1.2.3:1433,app2.f
 
 **No access to AVS?** Run only `target`. With no `source/` folder the report covers the test VM alone. The header says the source was not collected. There are no PASS/DIFF lines, and checks that would be compared become INFO, listing what the test VM has, with `~ expected` lines still marked. App services on Auto that are not running (Windows), or app units that failed (Linux), are FAIL. Checks with no result file are grouped in one `NOT COLLECTED` line.
 
+**Cutover.** Same steps, two differences. Run `source` again shortly before the cutover, so the baseline is current (the final sync carries it to Azure). Then run `target` with the flag, listing every peer the VM needs in production:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\migcheck\migcheck.ps1 target -Cutover -Peers 10.1.2.3:1433,app2.fqdn:443
+```
+```bash
+cd /home/<user>/migcheck && bash migcheck.sh target --cutover --peers 10.1.2.3:1433,app2.fqdn:443
+```
+
+The migrated VM is then on the production network, so what the test excuses counts:
+
+- Domain / IdM, DNS, NTP, NFS, update and activation failures are no longer `~ expected`.
+- `domain` is OK/FAIL: secure channel (Windows) or realm joined with sssd active (Linux).
+- `timesrc` is OK/FAIL on the clock being synchronised. On Linux the first sync can take a minute or two after boot.
+- `synsent` (blocked outbound) is FAIL.
+- `netfs` (Linux) is a DIFF when an NFS/CIFS mount point AVS had is not mounted.
+- `sessions` is a DIFF when an outbound peer AVS had is gone. Inbound connections (clients, your own SSH/RDP session) are shown as `~ expected`.
+
+The mode is saved in `target/`, so `compare` and `show` keep it.
+
 **3. Read the details.**
 
 ```
@@ -69,7 +89,7 @@ These scripts can be improved to contemplate any migration scenario, given that 
 ## Roadmap
 
 - **`.gitattributes`** (`*.sh text eol=lf`, `*.ps1 text eol=crlf`) so line endings never break the bash script.
-- **Configurable scenario**, e.g. `--from vmware --to azure`, with the expected-difference patterns in one profile file per scenario. Today the platform guard is just "Microsoft hypervisor or not", so an on-prem Hyper-V source is mistaken for Azure.
+- **Configurable scenario**, e.g. `--from vmware --to azure` (`--cutover` already swaps the test-network patterns for production ones), with the expected-difference patterns in one profile file per scenario. Today the platform guard is just "Microsoft hypervisor or not", so an on-prem Hyper-V source is mistaken for Azure.
 - **`--force`** to skip the platform guard (nested virtualisation, Azure-to-Azure moves).
 - **Same non-admin handling in both scripts.** Bash reduces checks if either side ran without root; PowerShell only looks at the source, so a non-admin Windows target can report false DIFFs.
 - **CI**: `shellcheck` and `PSScriptAnalyzer` on every push, plus a test that compares two saved result sets and checks the report.

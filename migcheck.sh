@@ -45,13 +45,19 @@
 # Summary: PASS / DIFF = compared with AVS, OK / FAIL = rule on the test VM alone, INFO = shown only.
 # Differences expected after the move (VMware -> Azure, isolated test network) are listed as
 # "~ expected" in the report and do not count as DIFF.
+#
+# Cutover: run "source" again shortly before it, then  target --cutover  on the migrated VM. The VM is
+# then on the production network, so IdM, DNS, NTP, NFS and update failures count again, and domain,
+# time sync and blocked outbound become OK/FAIL. "target --cutover" records the mode in target/, so a
+# later "compare" keeps it.
 # If bash says  $'\r': command not found  the file got Windows line endings. Fix:  sed -i 's/\r$//' migcheck.sh
 
 MODE=$1; shift
-ROOT=$PWD; PEERS=""; NAME=""
+ROOT=$PWD; PEERS=""; NAME=""; CUTOVER=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --peers) PEERS=${2//,/ }; shift 2 ;;
+    --cutover) CUTOVER=1; shift ;;
     --root)  ROOT=$2; shift 2 ;;
     *)       NAME=$1; shift ;;
   esac
@@ -59,7 +65,7 @@ done
 PATH="$PATH:/sbin:/usr/sbin"
 export LC_ALL=C
 case "$MODE" in source|target|compare|show) ;;
-  *) echo 'Usage: migcheck.sh source | target [--peers host:port,...] | compare | show [check]'; exit 1 ;; esac
+  *) echo 'Usage: migcheck.sh source | target [--peers host:port,...] [--cutover] | compare [--cutover] | show [check]'; exit 1 ;; esac
 
 # Expected after the move: VMware tools go, the Azure agent and Hyper-V daemons come, the Arc agent stops
 # on an Azure VM (it listens on 4034x), and the isolated test VNet has no IdM, DNS, NTP or NFS.
@@ -78,8 +84,10 @@ expected() {
     ports) echo ":4034[0-9]( |$)|$MOVE" ;;
     services) echo "$MOVE|$ONDEMAND" ;;
     software|jobs) echo "$MOVE" ;;
-    failed) echo "$MOVE|$NOIDM|$NOUPDATE" ;;
-    errors|kernelerr) echo "$MOVE|$NOIDM|$NOUPDATE|$UNCLEAN|mount" ;;
+    failed) if [ "$CUTOVER" = 1 ]; then echo "$MOVE"; else echo "$MOVE|$NOIDM|$NOUPDATE"; fi ;;
+    errors|kernelerr) if [ "$CUTOVER" = 1 ]; then echo "$MOVE|$UNCLEAN"; else echo "$MOVE|$NOIDM|$NOUPDATE|$UNCLEAN|mount"; fi ;;
+    # Inbound lines include the admin's own SSH session on AVS, gone when target runs from Run Command.
+    sessions) [ "$CUTOVER" = 1 ] && echo '^in ' ;;
   esac
 }
 
@@ -222,7 +230,13 @@ cmd_timesrc() {
   timedatectl
 }
 proc_timesrc() { grep -E 'synchronized|NTP' | sed 's/^ *//'; }
-judge_timesrc() { rule INFO timesrc "$(res target timesrc | join ', ')" timesrc; }
+judge_timesrc() {
+  local t; t=$(res target timesrc | join ', ')
+  if [ "$CUTOVER" = 0 ]; then rule INFO timesrc "$t" timesrc
+  elif res target timesrc | grep -qxE '(System clock|NTP) synchronized: yes'; then rule OK timesrc "$t" timesrc
+  # chrony / timesyncd can take a minute or two after boot to report a first sync.
+  else rule FAIL timesrc "not synchronized (re-run target after a few minutes): $t" timesrc; fi
+}
 
 def net both 'NIC and IP address correct'
 cmd_net() {
@@ -384,8 +398,9 @@ proc_sessions() {
     else if (pp + 0 < low) print "out | " pip ":" pp
     else print "out | " pip }'
 }
-# Peers outside the test set always vanish in the isolated VNet, so a difference is shown, not failed.
-judge_sessions() { check sessions infoonly; }
+# Peers outside the test set always vanish in the isolated VNet, so in a test a difference is shown,
+# not failed. After cutover an outbound peer gone from AVS counts; inbound lines are shown only.
+judge_sessions() { if [ "$CUTOVER" = 1 ]; then check sessions goneonly matchline; else check sessions infoonly; fi; }
 
 def synsent target 'Blocked outbound attempts'
 cmd_synsent() {
@@ -396,7 +411,7 @@ proc_synsent() {
 }
 judge_synsent() {
   local n; n=$(res target synsent | grep -c .)
-  if [ "$n" -gt 0 ]; then rule INFO synsent "$n blocked: $(res target synsent | join ', ')" synsent
+  if [ "$n" -gt 0 ]; then rule "$([ "$CUTOVER" = 1 ] && echo FAIL || echo INFO)" synsent "$n blocked: $(res target synsent | join ', ')" synsent
   else line OK synsent 'no blocked outbound'; fi
 }
 
@@ -409,7 +424,15 @@ proc_domain() {
   sed 's/^ *//' | grep -E '^(domain-name|configured):|^(active|inactive|failed|activating|unknown)$' |
     sed -E 's/^(active|inactive|failed|activating|unknown)$/sssd \1/'
 }
-judge_domain() { rule INFO domain "expected to fail in the test: $(res target domain | join ', ')" domain; }
+judge_domain() {
+  local d; d=$(res target domain | join ', ')
+  if [ "$CUTOVER" = 0 ]; then rule INFO domain "expected to fail in the test: $d" domain
+  # IdM clients set up with ipa-client-install have no realmd entry, so a failed sssd decides first.
+  elif res target domain | grep -qx 'sssd failed'; then rule FAIL domain "sssd failed: $d" domain
+  elif ! res target domain | grep -qE '^configured: (kerberos|ldap)'; then rule OK domain "not joined to a realm: $d" domain
+  elif res target domain | grep -qx 'sssd active'; then rule OK domain "$d" domain
+  else rule FAIL domain "joined but sssd not active: $d" domain; fi
+}
 
 def os both 'Extra: OS and kernel'
 cmd_os() {
@@ -437,7 +460,9 @@ cmd_netfs() {
   grep -E ' (nfs|nfs4|cifs|smb3) ' /proc/mounts
 }
 proc_netfs() { awk '{printf "%-25s | %s\n", $2, $1}'; }
-judge_netfs() { info netfs; }
+# Without NFS servers in the test network the mounts are only listed; after cutover a mount point AVS had
+# must be back. Compared on the mount point, so a share moved to a new server does not count.
+judge_netfs() { if [ "$CUTOVER" = 1 ]; then check netfs goneonly key=1; else info netfs; fi; }
 
 def software both 'Extra: software installed'
 cmd_software() {
@@ -464,6 +489,7 @@ collect() {
   DIR="$ROOT/$side"; mkdir -p "$DIR" || exit 1
   # Results of an earlier run would otherwise survive a check that is skipped this time.
   rm -f "$DIR"/*.txt
+  [ "$side" = target ] && [ "$CUTOVER" = 1 ] && echo True | save cutover
 
   # Shared by several proc_ steps.
   LOW=$(awk '{print $1}' /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null); LOW=${LOW:-32768}
@@ -598,6 +624,7 @@ compare_all() {
   local c f counts bad badtag verdict legend note="" head=()
   # collected.txt is written last, so an interrupted or empty source/ also counts as no AVS results.
   SOLO=0; [ -f "$ROOT/source/collected.txt" ] || SOLO=1
+  res target cutover | grep -qx True && CUTOVER=1
   NOTCOL=(); LOOK=' '
   PARTIAL=0; { res source elevated; res target elevated; } | grep -qx False && PARTIAL=1
   if [ "$SOLO" = 1 ]; then
@@ -621,6 +648,7 @@ compare_all() {
     legend='PASS/DIFF = compared with AVS, OK/FAIL = rule on the test VM, INFO = shown only, ~ expected = normal after the move'
     badtag='DIFF|FAIL|MISS|ERR'
   fi
+  [ "$CUTOVER" = 1 ] && head+=("cutover: production network, so IdM, DNS, NTP and update failures count")
   counts=$(printf '%s\n' "${SUM[@]}" | awk '{print $1}' | sort | uniq -c | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2}')
   bad=$(printf '%s\n' "${SUM[@]}" | awk -v t="^($badtag)\$" -v look="$LOOK" '$1 ~ t || ($1 == "INFO" && index(look, " " $2 " ")) {print $2}' | join ', ')
   if [ -n "$bad" ]; then verdict="RESULT: $counts -> look at: $bad  (migcheck.sh show <name>)"

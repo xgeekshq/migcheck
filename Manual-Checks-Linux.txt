@@ -27,6 +27,9 @@ or for digging into a line of the migcheck report.
 Legend
   Look at : what to read in the output
   Azure   : what is normal on the Azure copy, and what is a problem
+  Cutover : what changes after the cutover, when the VM is on the production
+            network: failures the test excuses (no IdM, DNS, NTP, NFS or update
+            servers) are real problems then. Script: target --cutover
 
 
 PLATFORM
@@ -129,6 +132,7 @@ Azure  : same as AVS.
 Look at: "System clock synchronized" and "NTP service".
 Azure  : the clock is right (compare with your own). NTP to a domain controller
          failing is normal in the isolated test network.
+Cutover: "System clock synchronized: yes". Give it a minute or two after boot.
 
 
 NETWORK
@@ -270,6 +274,7 @@ dependency map), as server:port.
 Look at: OK or FAIL for each tier.
 Azure  : OK for every tier that is in the same test. FAIL to a tier outside the
          test is expected (isolated network).
+Cutover: OK for every tier and dependency.
 
 
 20. ESTABLISHED CONNECTIONS BETWEEN TIERS
@@ -279,6 +284,7 @@ Azure  : OK for every tier that is in the same test. FAIL to a tier outside the
 Look at: "Peer Address:Port" = who this VM is talking to right now.
 Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
          (IdM, DNS, other apps) disappear: that is expected.
+Cutover: every outbound peer AVS had. Inbound clients may take a while to come back.
 
 
 21. BLOCKED OUTBOUND ATTEMPTS  (more with sudo: the program)
@@ -288,6 +294,7 @@ Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
 Look at: "Peer Address:Port" the VM tries to reach and cannot, and the program.
 Azure  : destinations outside the test = expected. Inside the test = a problem
          (firewall, NSG or wrong IP).
+Cutover: none. Any line is a missing NSG rule, route or firewall opening.
 
 
 SECURITY
@@ -303,3 +310,4 @@ AVS    : the IdM / AD domain, sssd active.
 Azure  : sssd may be failed or unable to reach the domain. Expected: there is no
          IdM in the test. Record it, it is not a defect. Domain logins fail, so
          use a local account to get in.
+Cutover: if joined, sssd active and a domain login works.
