@@ -37,14 +37,22 @@ the test VM then boots with the script and the AVS results already on its disk.
 Summary: PASS / DIFF = compared with AVS, OK / FAIL = rule on the test VM alone, INFO = shown only.
 Differences expected after the move (VMware -> Azure, isolated test network) are listed as
 "~ expected" in the report and do not count as DIFF.
+
+Cutover: run "source" again shortly before it, then  target -Cutover  on the migrated VM. The VM is
+then on the production network, so domain controller, DNS, time and activation errors count again,
+and domain, time sync and blocked outbound become OK/FAIL. "target -Cutover" records the mode in
+target\, so a later "compare" keeps it.
 #>
 param(
     [Parameter(Position = 0)][ValidateSet('source', 'target', 'compare', 'show')][string]$Mode,
     [Parameter(Position = 1)][string]$Name,
     [string]$Root = 'C:\migcheck',
-    [string[]]$Peers
+    [string[]]$Peers,
+    [switch]$Cutover,
+    # Skips the platform guard, to test the script on any machine. The run is marked "forced".
+    [switch]$Force
 )
-if (-not $Mode) { 'Usage: migcheck.ps1 source | target [-Peers host:port,...] | compare | show [check]'; exit 1 }
+if (-not $Mode) { 'Usage: migcheck.ps1 source [-Force] | target [-Peers host:port,...] [-Cutover] [-Force] | compare [-Cutover] | show [check]'; exit 1 }
 # powershell -File passes "a,b" as one string, not an array.
 $Peers = @($Peers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
@@ -52,14 +60,19 @@ $Peers = @($Peers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ 
 # and in the isolated test VNet there is no domain controller.
 $Move = 'VMware|VMTools|VGAuth|vm3dservice|vmStatsProvider|WindowsAzureGuestAgent|RdAgent|Windows Azure|himds|arcproxy|Azure Arc|Hybrid Instance|Guest Configuration|gc_|Azure Connected Machine|vmic|Hyper-V'
 # No DC, and no KMS for Windows activation (Security-SPP), in the isolated test network.
+$NoDC = 'NETLOGON|GroupPolicy|Time-Service|DNS-Client|Kerberos|Security-SPP'
 # EventLog 6008: the test VM boots from a replica of a running disk, so Windows logs an unexpected shutdown.
-$NoDC = 'NETLOGON|GroupPolicy|Time-Service|DNS-Client|Kerberos|Security-SPP|EventLog 6008'
+$Unclean = 'EventLog 6008'
+# Outbound session to a public address (Windows Update, CRL/OCSP, CDNs, telemetry): these come and go by the
+# minute, so after cutover only private peers (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16) count
+# when gone. Same pattern as PUBLICOUT in migcheck.sh.
+$PublicOut = '^out +\| +((([1-9]|1[1-9]|[2-9][0-9]|10[1-9]|11[0-9]|12[0-6]|12[89]|1[3-5][0-9]|16[0-8]|17[013-9]|18[0-9]|19[013-9]|2[0-5][0-9])|100\.([0-9]|[1-5][0-9]|6[0-3]|12[89]|1[3-9][0-9]|2[0-5][0-9])|169\.([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-35])|172\.([0-9]|1[0-5]|3[2-9]|[4-9][0-9]|1[0-9][0-9]|2[0-5][0-9])|192\.([0-9]|[1-9][0-9]|1[0-5][0-9]|16[0-79]|1[7-9][0-9]|2[0-5][0-9]))\.|[23][0-9a-f]{3}:)'
 # Services that start on demand (Manual, delayed or trigger start) run or not depending on the minutes
 # before the snapshot, so a difference in them is listed but does not count. Plain Automatic ones count.
 $OnDemand = '\|\s*(Manual|Disabled|Auto-Delayed|Auto-Trigger|Manual-Trigger)\s*\|'
 $Expected = @{
     ports = $Move; services = "$Move|$OnDemand"; autostop = "$Move|$OnDemand"; tasks = $Move
-    syserr = "$Move|$NoDC"; apperr = "$Move|$NoDC"
+    syserr = "$Move|$NoDC|$Unclean"; apperr = "$Move|$NoDC|$Unclean"
 }
 $PerUser = '_[0-9a-f]{4,}$'   # per-user services (name ending _1a2b3c4d) only run while someone is logged on
 
@@ -241,7 +254,10 @@ Def @{
     File    = 'agent'
     Judge   = {
         $a = @(Res target agent)
-        if ($a -match '^WindowsAzureGuestAgent\s*\|\s*Running$') { Rule OK agent ($a -join ', ') $a } else { Rule FAIL agent ($a -join ', ') $a } }
+        if ($a -match '^WindowsAzureGuestAgent\s*\|\s*Running$') { Rule OK agent ($a -join ', ') $a }
+        # Neither service exists: say so, an empty FAIL line explains nothing.
+        elseif (-not $a.Count) { Line FAIL agent 'agent not installed (no WindowsAzureGuestAgent or RdAgent service)' }
+        else { Rule FAIL agent ($a -join ', ') $a } }
 }
 
 Def @{
@@ -314,7 +330,11 @@ Def @{
     }
     Process = { param($raw) $raw | Select-String '^(Source|Last Successful Sync Time):' | ForEach-Object { $_.Line.Trim() } }
     File    = 'timesrc'
-    Judge   = { $ts = @(Res target timesrc); Rule INFO timesrc ($ts -join ', ') $ts }
+    Judge   = {
+        $ts = @(Res target timesrc)
+        if (-not $script:Cutover) { Rule INFO timesrc ($ts -join ', ') $ts }
+        elseif (-not $ts.Count -or $ts -match 'Local CMOS Clock|Free-running|unspecified') { Rule FAIL timesrc ('not synchronized: ' + ($ts -join ', ')) $ts }
+        else { Rule OK timesrc ($ts -join ', ') $ts } }
 }
 
 Def @{
@@ -395,7 +415,8 @@ Def @{
     File    = 'svcacct'
     Judge   = {
         $sa = @(Res target svcacct)
-        if ($sa.Count) { Rule INFO svcacct ('{0} on domain accounts, fail without DC: {1}' -f $sa.Count, (($sa | ForEach-Object { ($_ -split '\|')[0].Trim() }) -join ', ')) $sa }
+        $why = if ($script:Cutover) { 'need the DC' } else { 'fail without DC' }
+        if ($sa.Count) { Rule INFO svcacct ('{0} on domain accounts, {1}: {2}' -f $sa.Count, $why, (($sa | ForEach-Object { ($_ -split '\|')[0].Trim() }) -join ', ')) $sa }
         else { Line OK svcacct 'none on domain accounts' } }
 }
 
@@ -484,8 +505,9 @@ Def @{
             elseif ($_.RemotePort -lt 49152) { 'out | {0}:{1}' -f $_.RemoteAddress, $_.RemotePort }
             else { 'out | {0}' -f $_.RemoteAddress } } }
     File    = 'sessions'
-    # Peers outside the test set always vanish in the isolated VNet, so a difference is shown, not failed.
-    Judge   = { Check sessions -InfoOnly }
+    # Peers outside the test set always vanish in the isolated VNet, so in a test a difference is shown,
+    # not failed. After cutover an outbound peer gone from AVS counts; inbound lines are shown only.
+    Judge   = { if ($script:Cutover) { Check sessions -GoneOnly -MatchLine } else { Check sessions -InfoOnly } }
 }
 
 Def @{
@@ -497,7 +519,7 @@ Def @{
     File    = 'synsent'
     Judge   = {
         $ss = @(Res target synsent)
-        if ($ss.Count) { Rule INFO synsent ('{0} blocked: {1}' -f $ss.Count, ($ss -join ', ')) $ss } else { Line OK synsent 'no blocked outbound' } }
+        if ($ss.Count) { Rule $(if ($script:Cutover) { 'FAIL' } else { 'INFO' }) synsent ('{0} blocked: {1}' -f $ss.Count, ($ss -join ', ')) $ss } else { Line OK synsent 'no blocked outbound' } }
 }
 
 Def @{
@@ -533,13 +555,20 @@ Def @{
 }
 
 Def @{
-    Check   = 'Domain dependency (expected failure)'; Side = 'target'
+    Check   = 'Domain dependency'; Side = 'target'
     Command = {
         nltest "/sc_query:$((Get-CimInstance Win32_ComputerSystem).Domain)" 2>&1
     }
-    Process = { param($raw) $raw | Select-String 'Status =' | ForEach-Object { $_.Line.Trim() } }
+    # On a workgroup server nltest fails too, so the join state decides first.
+    Process = { param($raw)
+        if (-not (Get-CimInstance Win32_ComputerSystem).PartOfDomain) { 'not domain-joined' }
+        else { $raw | Select-String 'Status =' | ForEach-Object { $_.Line.Trim() } } }
     File    = 'domain'
-    Judge   = { $dm = @(Res target domain); Rule INFO domain ('secure channel: ' + ($dm -join ', ')) $dm }
+    Judge   = {
+        $dm = @(Res target domain)
+        if (-not $script:Cutover) { Rule INFO domain ('secure channel: ' + ($dm -join ', ')) $dm }
+        elseif ($dm -contains 'not domain-joined' -or ($dm -match 'NERR_Success' -and -not ($dm -match 'failed'))) { Rule OK domain ($dm -join ', ') $dm }
+        else { Rule FAIL domain ('secure channel: ' + ($dm -join ', ')) $dm } }
 }
 
 Def @{
@@ -596,8 +625,17 @@ Def @{
 # ---------- run ----------
 function Collect($side) {
     $onAzure = (Get-CimInstance Win32_ComputerSystem).Manufacturer -eq 'Microsoft Corporation'
-    if ($side -eq 'source' -and $onAzure) { 'Stop: this is the Azure VM. Run "source" on the AVS VM.'; exit 1 }
-    if ($side -eq 'target' -and -not $onAzure) { 'Stop: this is not the Azure VM. Run "target" on the test VM.'; exit 1 }
+    $wrong = ($side -eq 'source' -and $onAzure) -or ($side -eq 'target' -and -not $onAzure)
+    if ($wrong -and -not $Force) {
+        if ($side -eq 'source') { 'Stop: this is the Azure VM. Run "source" on the AVS VM.' }
+        else { 'Stop: this is not the Azure VM. Run "target" on the test VM.' }
+        exit 1
+    }
+    $forced = ''
+    if ($wrong) {
+        $forced = ' (forced: platform check skipped, test run only)'
+        "Platform check skipped (-Force): $side on the wrong platform. Use the results to test the script, not a migration."
+    }
     $script:Dir = Join-Path $Root $side
     New-Item -ItemType Directory -Force -Path $script:Dir | Out-Null
     # Results of an earlier run would otherwise survive a check that fails or is skipped this time.
@@ -605,6 +643,7 @@ function Collect($side) {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
     Save elevated "$admin"
+    if ($side -eq 'target' -and $Cutover) { Save cutover 'True' }
 
     foreach ($chk in $Checks) {
         if ($chk.Side -eq 'target' -and $side -ne 'target') { continue }
@@ -616,7 +655,7 @@ function Collect($side) {
     }
 
     Set-Content -Path (Join-Path $script:Dir 'collected.txt') -Encoding UTF8 -Value (
-        '{0} {1} collected {2:yyyy-MM-dd HH:mm} UTC' -f $side, $env:COMPUTERNAME, (Get-Date).ToUniversalTime())
+        '{0} {1} collected {2:yyyy-MM-dd HH:mm} UTC{3}' -f $side, $env:COMPUTERNAME, (Get-Date).ToUniversalTime(), $forced)
     "Collected $side results in $script:Dir"
     if (-not $admin) { 'Not elevated: tasks, shares and TLS may be incomplete. Re-run from an elevated prompt.' }
 }
@@ -625,6 +664,13 @@ function Compare-All {
     if (-not (Test-Path (Join-Path $Root 'target'))) { "No $Root\target yet: run target first."; exit 1 }
     # collected.txt is written last, so an interrupted or empty source\ also counts as no AVS results.
     $script:Solo = -not (Has source collected)
+    $script:Cutover = $Cutover -or (Res target cutover) -eq 'True'
+    if ($script:Cutover) {
+        foreach ($k in 'syserr', 'apperr') { $Expected[$k] = "$Move|$Unclean" }
+        # Inbound lines include the admin's own RDP session on AVS, gone when target runs from Run Command.
+        # Internet peers come and go by the minute: only a private outbound peer that is gone counts.
+        $Expected['sessions'] = "^in |$PublicOut"
+    }
     $script:NotCol = New-Object System.Collections.Generic.List[string]
     $script:Look = New-Object System.Collections.Generic.List[string]
     $script:Partial = (Res source elevated) -eq 'False'
@@ -646,6 +692,7 @@ function Compare-All {
         $legend = 'PASS/DIFF = compared with AVS, OK/FAIL = rule on the test VM, INFO = shown only, ~ expected = normal after the move'
         $badTag = '^(DIFF|FAIL|MISS|ERR)\s'
     }
+    if ($script:Cutover) { $head += 'cutover: production network, so domain, DNS, time and activation errors count' }
     $counts = @($Sum) | ForEach-Object { ($_ -split ' ')[0] } | Group-Object | Sort-Object Name | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name }
     $bad = @(@($Sum) | Where-Object { $_ -match $badTag -or ($_ -match '^INFO\s+(\S+)' -and $Look -contains $Matches[1]) } | ForEach-Object { ($_ -split '\s+')[1] })
     # Without a baseline nothing can be called "all good".

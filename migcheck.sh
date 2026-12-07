@@ -45,13 +45,20 @@
 # Summary: PASS / DIFF = compared with AVS, OK / FAIL = rule on the test VM alone, INFO = shown only.
 # Differences expected after the move (VMware -> Azure, isolated test network) are listed as
 # "~ expected" in the report and do not count as DIFF.
+#
+# Cutover: run "source" again shortly before it, then  target --cutover  on the migrated VM. The VM is
+# then on the production network, so IdM, DNS, NTP, NFS and update failures count again, and domain,
+# time sync and blocked outbound become OK/FAIL. "target --cutover" records the mode in target/, so a
+# later "compare" keeps it.
 # If bash says  $'\r': command not found  the file got Windows line endings. Fix:  sed -i 's/\r$//' migcheck.sh
 
 MODE=$1; shift
-ROOT=$PWD; PEERS=""; NAME=""
+ROOT=$PWD; PEERS=""; NAME=""; CUTOVER=0; FORCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --peers) PEERS=${2//,/ }; shift 2 ;;
+    --cutover) CUTOVER=1; shift ;;
+    --force) FORCE=1; shift ;;   # skips the platform guard, to test the script on any machine
     --root)  ROOT=$2; shift 2 ;;
     *)       NAME=$1; shift ;;
   esac
@@ -59,7 +66,7 @@ done
 PATH="$PATH:/sbin:/usr/sbin"
 export LC_ALL=C
 case "$MODE" in source|target|compare|show) ;;
-  *) echo 'Usage: migcheck.sh source | target [--peers host:port,...] | compare | show [check]'; exit 1 ;; esac
+  *) echo 'Usage: migcheck.sh source [--force] | target [--peers host:port,...] [--cutover] [--force] | compare [--cutover] | show [check]'; exit 1 ;; esac
 
 # Expected after the move: VMware tools go, the Azure agent and Hyper-V daemons come, the Arc agent stops
 # on an Azure VM (it listens on 4034x), and the isolated test VNet has no IdM, DNS, NTP or NFS.
@@ -70,6 +77,10 @@ NOIDM='sssd|realmd|krb5|kerberos|ldap|nfs|rpc|chrony|ntp|resolv|dns'
 NOUPDATE='rhsm|subscription-manager|insights-client|dnf-makecache|yum-makecache|packagekit|apt-daily|unattended-upgrade|snapd|landscape'
 # The test VM boots from a copy of a running disk, so journald finds its files not closed properly.
 UNCLEAN='uncleanly shut down|unclean shutdown'
+# Outbound session to a public address (package mirrors, CRL/OCSP, CDNs, telemetry): these come and go by the
+# minute, so after cutover only private peers (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16) count
+# when gone. Same pattern as $PublicOut in migcheck.ps1.
+PUBLICOUT='^out +\| +((([1-9]|1[1-9]|[2-9][0-9]|10[1-9]|11[0-9]|12[0-6]|12[89]|1[3-5][0-9]|16[0-8]|17[013-9]|18[0-9]|19[013-9]|2[0-5][0-9])|100\.([0-9]|[1-5][0-9]|6[0-3]|12[89]|1[3-9][0-9]|2[0-5][0-9])|169\.([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-35])|172\.([0-9]|1[0-5]|3[2-9]|[4-9][0-9]|1[0-9][0-9]|2[0-5][0-9])|192\.([0-9]|[1-9][0-9]|1[0-5][0-9]|16[0-79]|1[7-9][0-9]|2[0-5][0-9]))\.|[23][0-9a-f]{3}:)'
 # Units not enabled at boot (static, disabled, indirect, transient) run when something starts them, so
 # whether they run depends on the minutes before the snapshot: listed, not counted. Enabled ones count.
 ONDEMAND='\| *(static|disabled|indirect|transient) *\|'
@@ -78,8 +89,11 @@ expected() {
     ports) echo ":4034[0-9]( |$)|$MOVE" ;;
     services) echo "$MOVE|$ONDEMAND" ;;
     software|jobs) echo "$MOVE" ;;
-    failed) echo "$MOVE|$NOIDM|$NOUPDATE" ;;
-    errors|kernelerr) echo "$MOVE|$NOIDM|$NOUPDATE|$UNCLEAN|mount" ;;
+    failed) if [ "$CUTOVER" = 1 ]; then echo "$MOVE"; else echo "$MOVE|$NOIDM|$NOUPDATE"; fi ;;
+    errors|kernelerr) if [ "$CUTOVER" = 1 ]; then echo "$MOVE|$UNCLEAN"; else echo "$MOVE|$NOIDM|$NOUPDATE|$UNCLEAN|mount"; fi ;;
+    # Inbound lines include the admin's own SSH session on AVS, gone when target runs from Run Command.
+    # Internet peers come and go by the minute: only a private outbound peer that is gone counts.
+    sessions) [ "$CUTOVER" = 1 ] && echo "^in |$PUBLICOUT" ;;
   esac
 }
 
@@ -222,7 +236,13 @@ cmd_timesrc() {
   timedatectl
 }
 proc_timesrc() { grep -E 'synchronized|NTP' | sed 's/^ *//'; }
-judge_timesrc() { rule INFO timesrc "$(res target timesrc | join ', ')" timesrc; }
+judge_timesrc() {
+  local t; t=$(res target timesrc | join ', ')
+  if [ "$CUTOVER" = 0 ]; then rule INFO timesrc "$t" timesrc
+  elif res target timesrc | grep -qxE '(System clock|NTP) synchronized: yes'; then rule OK timesrc "$t" timesrc
+  # chrony / timesyncd can take a minute or two after boot to report a first sync.
+  else rule FAIL timesrc "not synchronized (re-run target after a few minutes): $t" timesrc; fi
+}
 
 def net both 'NIC and IP address correct'
 cmd_net() {
@@ -384,8 +404,9 @@ proc_sessions() {
     else if (pp + 0 < low) print "out | " pip ":" pp
     else print "out | " pip }'
 }
-# Peers outside the test set always vanish in the isolated VNet, so a difference is shown, not failed.
-judge_sessions() { check sessions infoonly; }
+# Peers outside the test set always vanish in the isolated VNet, so in a test a difference is shown,
+# not failed. After cutover an outbound peer gone from AVS counts; inbound lines are shown only.
+judge_sessions() { if [ "$CUTOVER" = 1 ]; then check sessions goneonly matchline; else check sessions infoonly; fi; }
 
 def synsent target 'Blocked outbound attempts'
 cmd_synsent() {
@@ -396,20 +417,40 @@ proc_synsent() {
 }
 judge_synsent() {
   local n; n=$(res target synsent | grep -c .)
-  if [ "$n" -gt 0 ]; then rule INFO synsent "$n blocked: $(res target synsent | join ', ')" synsent
+  if [ "$n" -gt 0 ]; then rule "$([ "$CUTOVER" = 1 ] && echo FAIL || echo INFO)" synsent "$n blocked: $(res target synsent | join ', ')" synsent
   else line OK synsent 'no blocked outbound'; fi
 }
 
-def domain target 'Domain / IDM dependency (expected failure)'
+def domain target 'Domain / IDM dependency'
 cmd_domain() {
   realm list
   systemctl is-active sssd
+  # IdM clients enrolled with ipa-client-install have no realmd entry: their IdM / sssd config shows them.
+  # sssd.conf is root-only (0600). Unreadable, it still counts: sssd needs a domain in it to start at all.
+  local f
+  [ -f /etc/ipa/default.conf ] && echo 'idm-config: /etc/ipa/default.conf'
+  for f in /etc/sssd/sssd.conf /etc/sssd/conf.d/*.conf; do
+    [ -e "$f" ] || continue
+    if [ -r "$f" ]; then
+      sed -nE 's/^[[:space:]]*id_provider[[:space:]]*=[[:space:]]*(ipa|ad|ldap)[[:space:]]*$/idm-config: id_provider = \1/p' "$f"
+    else echo "idm-config: $f (not readable without root)"; fi
+  done
 }
 proc_domain() {
-  sed 's/^ *//' | grep -E '^(domain-name|configured):|^(active|inactive|failed|activating|unknown)$' |
+  sed 's/^ *//' | grep -E '^(domain-name|configured|idm-config):|^(active|inactive|failed|activating|unknown)$' |
     sed -E 's/^(active|inactive|failed|activating|unknown)$/sssd \1/'
 }
-judge_domain() { rule INFO domain "expected to fail in the test: $(res target domain | join ', ')" domain; }
+judge_domain() {
+  local d; d=$(res target domain | join ', ')
+  if [ "$CUTOVER" = 0 ]; then rule INFO domain "expected to fail in the test: $d" domain
+  elif res target domain | grep -qx 'sssd failed'; then rule FAIL domain "sssd failed: $d" domain
+  elif res target domain | grep -qx 'sssd active' &&
+       res target domain | grep -qE '^(configured: (kerberos|ldap)|idm-config:)'; then rule OK domain "$d" domain
+  elif res target domain | grep -qE '^configured: (kerberos|ldap)'; then rule FAIL domain "joined but sssd not active: $d" domain
+  # Enrolled with ipa-client-install (no realmd entry): the IdM / sssd config shows it, so sssd must run.
+  elif res target domain | grep -q '^idm-config:'; then rule FAIL domain "IdM client but sssd not active: $d" domain
+  else rule OK domain "not joined to a realm: $d" domain; fi
+}
 
 def os both 'Extra: OS and kernel'
 cmd_os() {
@@ -437,7 +478,9 @@ cmd_netfs() {
   grep -E ' (nfs|nfs4|cifs|smb3) ' /proc/mounts
 }
 proc_netfs() { awk '{printf "%-25s | %s\n", $2, $1}'; }
-judge_netfs() { info netfs; }
+# Without NFS servers in the test network the mounts are only listed; after cutover a mount point AVS had
+# must be back. Compared on the mount point, so a share moved to a new server does not count.
+judge_netfs() { if [ "$CUTOVER" = 1 ]; then check netfs goneonly key=1; else info netfs; fi; }
 
 def software both 'Extra: software installed'
 cmd_software() {
@@ -456,14 +499,23 @@ judge_size() { info size; }
 
 # ---------- collect ----------
 collect() {
-  local side=$1 virt vendor azure=0 c f s
+  local side=$1 virt vendor azure=0 wrong=0 forced="" c f s
   virt=$(systemd-detect-virt 2>/dev/null); vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)
   case "$virt $vendor" in *icrosoft*) azure=1 ;; esac
-  if [ "$side" = source ] && [ $azure = 1 ]; then echo 'Stop: this is the Azure VM. Run "source" on the AVS VM.'; exit 1; fi
-  if [ "$side" = target ] && [ $azure = 0 ]; then echo 'Stop: this is not the Azure VM. Run "target" on the test VM.'; exit 1; fi
+  { [ "$side" = source ] && [ $azure = 1 ]; } || { [ "$side" = target ] && [ $azure = 0 ]; } && wrong=1
+  if [ $wrong = 1 ] && [ "$FORCE" = 0 ]; then
+    if [ "$side" = source ]; then echo 'Stop: this is the Azure VM. Run "source" on the AVS VM.'
+    else echo 'Stop: this is not the Azure VM. Run "target" on the test VM.'; fi
+    exit 1
+  fi
+  if [ $wrong = 1 ]; then
+    forced=' (forced: platform check skipped, test run only)'
+    echo "Platform check skipped (--force): $side on the wrong platform. Use the results to test the script, not a migration."
+  fi
   DIR="$ROOT/$side"; mkdir -p "$DIR" || exit 1
   # Results of an earlier run would otherwise survive a check that is skipped this time.
   rm -f "$DIR"/*.txt
+  [ "$side" = target ] && [ "$CUTOVER" = 1 ] && echo True | save cutover
 
   # Shared by several proc_ steps.
   LOW=$(awk '{print $1}' /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null); LOW=${LOW:-32768}
@@ -480,7 +532,7 @@ collect() {
     "cmd_$f" 2>/dev/null | "proc_$f" | save "$f"
   done
 
-  echo "$side $(hostname -s) collected $(date -u '+%Y-%m-%d %H:%M') UTC" > "$DIR/collected.txt"
+  echo "$side $(hostname -s) collected $(date -u '+%Y-%m-%d %H:%M') UTC$forced" > "$DIR/collected.txt"
   echo "Collected $side results in $DIR"
   [ "$(id -u)" = 0 ] || echo 'Not root: fine. Port owners, other users'"'"' cron jobs and maybe the journal are not visible, so those checks compare less.'
 }
@@ -598,6 +650,7 @@ compare_all() {
   local c f counts bad badtag verdict legend note="" head=()
   # collected.txt is written last, so an interrupted or empty source/ also counts as no AVS results.
   SOLO=0; [ -f "$ROOT/source/collected.txt" ] || SOLO=1
+  res target cutover | grep -qx True && CUTOVER=1
   NOTCOL=(); LOOK=' '
   PARTIAL=0; { res source elevated; res target elevated; } | grep -qx False && PARTIAL=1
   if [ "$SOLO" = 1 ]; then
@@ -621,6 +674,7 @@ compare_all() {
     legend='PASS/DIFF = compared with AVS, OK/FAIL = rule on the test VM, INFO = shown only, ~ expected = normal after the move'
     badtag='DIFF|FAIL|MISS|ERR'
   fi
+  [ "$CUTOVER" = 1 ] && head+=("cutover: production network, so IdM, DNS, NTP and update failures count")
   counts=$(printf '%s\n' "${SUM[@]}" | awk '{print $1}' | sort | uniq -c | awk '{printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2}')
   bad=$(printf '%s\n' "${SUM[@]}" | awk -v t="^($badtag)\$" -v look="$LOOK" '$1 ~ t || ($1 == "INFO" && index(look, " " $2 " ")) {print $2}' | join ', ')
   if [ -n "$bad" ]; then verdict="RESULT: $counts -> look at: $bad  (migcheck.sh show <name>)"
