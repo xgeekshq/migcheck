@@ -48,9 +48,11 @@ param(
     [Parameter(Position = 1)][string]$Name,
     [string]$Root = 'C:\migcheck',
     [string[]]$Peers,
-    [switch]$Cutover
+    [switch]$Cutover,
+    # Skips the platform guard, to test the script on any machine. The run is marked "forced".
+    [switch]$Force
 )
-if (-not $Mode) { 'Usage: migcheck.ps1 source | target [-Peers host:port,...] [-Cutover] | compare [-Cutover] | show [check]'; exit 1 }
+if (-not $Mode) { 'Usage: migcheck.ps1 source [-Force] | target [-Peers host:port,...] [-Cutover] [-Force] | compare [-Cutover] | show [check]'; exit 1 }
 # powershell -File passes "a,b" as one string, not an array.
 $Peers = @($Peers -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
@@ -61,6 +63,10 @@ $Move = 'VMware|VMTools|VGAuth|vm3dservice|vmStatsProvider|WindowsAzureGuestAgen
 $NoDC = 'NETLOGON|GroupPolicy|Time-Service|DNS-Client|Kerberos|Security-SPP'
 # EventLog 6008: the test VM boots from a replica of a running disk, so Windows logs an unexpected shutdown.
 $Unclean = 'EventLog 6008'
+# Outbound session to a public address (Windows Update, CRL/OCSP, CDNs, telemetry): these come and go by the
+# minute, so after cutover only private peers (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16) count
+# when gone. Same pattern as PUBLICOUT in migcheck.sh.
+$PublicOut = '^out +\| +((([1-9]|1[1-9]|[2-9][0-9]|10[1-9]|11[0-9]|12[0-6]|12[89]|1[3-5][0-9]|16[0-8]|17[013-9]|18[0-9]|19[013-9]|2[0-5][0-9])|100\.([0-9]|[1-5][0-9]|6[0-3]|12[89]|1[3-9][0-9]|2[0-5][0-9])|169\.([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-35])|172\.([0-9]|1[0-5]|3[2-9]|[4-9][0-9]|1[0-9][0-9]|2[0-5][0-9])|192\.([0-9]|[1-9][0-9]|1[0-5][0-9]|16[0-79]|1[7-9][0-9]|2[0-5][0-9]))\.|[23][0-9a-f]{3}:)'
 # Services that start on demand (Manual, delayed or trigger start) run or not depending on the minutes
 # before the snapshot, so a difference in them is listed but does not count. Plain Automatic ones count.
 $OnDemand = '\|\s*(Manual|Disabled|Auto-Delayed|Auto-Trigger|Manual-Trigger)\s*\|'
@@ -248,7 +254,10 @@ Def @{
     File    = 'agent'
     Judge   = {
         $a = @(Res target agent)
-        if ($a -match '^WindowsAzureGuestAgent\s*\|\s*Running$') { Rule OK agent ($a -join ', ') $a } else { Rule FAIL agent ($a -join ', ') $a } }
+        if ($a -match '^WindowsAzureGuestAgent\s*\|\s*Running$') { Rule OK agent ($a -join ', ') $a }
+        # Neither service exists: say so, an empty FAIL line explains nothing.
+        elseif (-not $a.Count) { Line FAIL agent 'agent not installed (no WindowsAzureGuestAgent or RdAgent service)' }
+        else { Rule FAIL agent ($a -join ', ') $a } }
 }
 
 Def @{
@@ -546,7 +555,7 @@ Def @{
 }
 
 Def @{
-    Check   = 'Domain dependency (expected failure)'; Side = 'target'
+    Check   = 'Domain dependency'; Side = 'target'
     Command = {
         nltest "/sc_query:$((Get-CimInstance Win32_ComputerSystem).Domain)" 2>&1
     }
@@ -616,8 +625,17 @@ Def @{
 # ---------- run ----------
 function Collect($side) {
     $onAzure = (Get-CimInstance Win32_ComputerSystem).Manufacturer -eq 'Microsoft Corporation'
-    if ($side -eq 'source' -and $onAzure) { 'Stop: this is the Azure VM. Run "source" on the AVS VM.'; exit 1 }
-    if ($side -eq 'target' -and -not $onAzure) { 'Stop: this is not the Azure VM. Run "target" on the test VM.'; exit 1 }
+    $wrong = ($side -eq 'source' -and $onAzure) -or ($side -eq 'target' -and -not $onAzure)
+    if ($wrong -and -not $Force) {
+        if ($side -eq 'source') { 'Stop: this is the Azure VM. Run "source" on the AVS VM.' }
+        else { 'Stop: this is not the Azure VM. Run "target" on the test VM.' }
+        exit 1
+    }
+    $forced = ''
+    if ($wrong) {
+        $forced = ' (forced: platform check skipped, test run only)'
+        "Platform check skipped (-Force): $side on the wrong platform. Use the results to test the script, not a migration."
+    }
     $script:Dir = Join-Path $Root $side
     New-Item -ItemType Directory -Force -Path $script:Dir | Out-Null
     # Results of an earlier run would otherwise survive a check that fails or is skipped this time.
@@ -637,7 +655,7 @@ function Collect($side) {
     }
 
     Set-Content -Path (Join-Path $script:Dir 'collected.txt') -Encoding UTF8 -Value (
-        '{0} {1} collected {2:yyyy-MM-dd HH:mm} UTC' -f $side, $env:COMPUTERNAME, (Get-Date).ToUniversalTime())
+        '{0} {1} collected {2:yyyy-MM-dd HH:mm} UTC{3}' -f $side, $env:COMPUTERNAME, (Get-Date).ToUniversalTime(), $forced)
     "Collected $side results in $script:Dir"
     if (-not $admin) { 'Not elevated: tasks, shares and TLS may be incomplete. Re-run from an elevated prompt.' }
 }
@@ -650,7 +668,8 @@ function Compare-All {
     if ($script:Cutover) {
         foreach ($k in 'syserr', 'apperr') { $Expected[$k] = "$Move|$Unclean" }
         # Inbound lines include the admin's own RDP session on AVS, gone when target runs from Run Command.
-        $Expected['sessions'] = '^in '
+        # Internet peers come and go by the minute: only a private outbound peer that is gone counts.
+        $Expected['sessions'] = "^in |$PublicOut"
     }
     $script:NotCol = New-Object System.Collections.Generic.List[string]
     $script:Look = New-Object System.Collections.Generic.List[string]

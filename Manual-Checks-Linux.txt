@@ -284,7 +284,9 @@ Cutover: OK for every tier and dependency.
 Look at: "Peer Address:Port" = who this VM is talking to right now.
 Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
          (IdM, DNS, other apps) disappear: that is expected.
-Cutover: every outbound peer AVS had. Inbound clients may take a while to come back.
+Cutover: every outbound peer on a private address AVS had. Internet peers (package
+         mirrors, certificate checks, CDNs) come and go by the minute. Inbound
+         clients may take a while to come back.
 
 
 21. BLOCKED OUTBOUND ATTEMPTS  (more with sudo: the program)
@@ -300,14 +302,20 @@ Cutover: none. Any line is a missing NSG rule, route or firewall opening.
 SECURITY
 ========
 
-22. DOMAIN / IDM DEPENDENCY (EXPECTED FAILURE)
-----------------------------------------------
+22. DOMAIN / IDM DEPENDENCY  (more with sudo)
+---------------------------------------------
     realm list
     systemctl is-active sssd
+    ls /etc/ipa/default.conf
+    grep -h id_provider /etc/sssd/sssd.conf /etc/sssd/conf.d/*.conf
 
-Look at: domain-name and configured (if joined), and the sssd state.
+Look at: domain-name and configured (if joined), the sssd state, and the IdM
+         config. A client enrolled with ipa-client-install has no realm list
+         entry: /etc/ipa/default.conf or an id_provider of ipa, ad or ldap shows it.
+         Without sudo sssd.conf gives "Permission denied": it exists, so sssd is
+         set up for a domain.
 AVS    : the IdM / AD domain, sssd active.
 Azure  : sssd may be failed or unable to reach the domain. Expected: there is no
          IdM in the test. Record it, it is not a defect. Domain logins fail, so
          use a local account to get in.
-Cutover: if joined, sssd active and a domain login works.
+Cutover: if joined or an IdM client, sssd active and a domain login works.

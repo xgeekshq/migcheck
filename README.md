@@ -42,11 +42,11 @@ cd /home/<user>/migcheck && bash migcheck.sh target --cutover --peers 10.1.2.3:1
 The migrated VM is then on the production network, so what the test excuses counts:
 
 - Domain / IdM, DNS, NTP, NFS, update and activation failures are no longer `~ expected`.
-- `domain` is OK/FAIL: secure channel (Windows) or realm joined with sssd active (Linux).
+- `domain` is OK/FAIL: secure channel (Windows) or, on Linux, sssd active when the VM is joined to a realm or is an IdM client (`/etc/ipa/default.conf` or an `id_provider` of ipa, ad or ldap in `sssd.conf`).
 - `timesrc` is OK/FAIL on the clock being synchronised. On Linux the first sync can take a minute or two after boot.
 - `synsent` (blocked outbound) is FAIL.
 - `netfs` (Linux) is a DIFF when an NFS/CIFS mount point AVS had is not mounted.
-- `sessions` is a DIFF when an outbound peer AVS had is gone. Inbound connections (clients, your own SSH/RDP session) are shown as `~ expected`.
+- `sessions` is a DIFF when an outbound peer on a private address (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16) that AVS had is gone. Peers on public addresses (updates, certificate checks, CDNs, telemetry) come and go by the minute, and inbound connections (clients, your own SSH/RDP session) come back on their own: both are shown as `~ expected`.
 
 The mode is saved in `target/`, so `compare` and `show` keep it.
 
@@ -73,7 +73,7 @@ Full report: `report.txt` next to the script.
 ## Gotchas
 
 - **Order matters.** If `source` ran after the recovery point, the target has no `source/` folder and gives only the target-only report. For a full comparison: re-run source, wait for a newer point, test-migrate again.
-- **Platform guard.** `source` refuses to run on Azure and `target` refuses to run anywhere else (detected via the Microsoft hypervisor / manufacturer).
+- **Platform guard.** `source` refuses to run on Azure and `target` refuses to run anywhere else (detected via the Microsoft hypervisor / manufacturer). To test the script itself on any machine, add `--force` / `-Force`: the run is marked "forced: platform check skipped, test run only" in `collected.txt` and so in the report header. Never use it for a real migration check.
 - **Run Command shows only the last 4 KB.** The verdict is printed last; use `show <check>` to read the rest piece by piece.
 - **Linux Run Command starts in another folder**: always `cd` to the script folder first.
 - **Without root / elevation** a few checks see less (port owners, other users' crontabs, scheduled tasks, shares, TLS bindings, journal). The scripts adapt and add a `noroot` INFO line; run elevated on the source for the fullest baseline.
@@ -90,7 +90,6 @@ These scripts can be improved to contemplate any migration scenario, given that 
 
 - **`.gitattributes`** (`*.sh text eol=lf`, `*.ps1 text eol=crlf`) so line endings never break the bash script.
 - **Configurable scenario**, e.g. `--from vmware --to azure` (`--cutover` already swaps the test-network patterns for production ones), with the expected-difference patterns in one profile file per scenario. Today the platform guard is just "Microsoft hypervisor or not", so an on-prem Hyper-V source is mistaken for Azure.
-- **`--force`** to skip the platform guard (nested virtualisation, Azure-to-Azure moves).
 - **Same non-admin handling in both scripts.** Bash reduces checks if either side ran without root; PowerShell only looks at the source, so a non-admin Windows target can report false DIFFs.
 - **CI**: `shellcheck` and `PSScriptAnalyzer` on every push, plus a test that compares two saved result sets and checks the report.
 - **Machine-readable output**: a JSON summary next to `report.txt`, and a non-zero exit code on DIFF / FAIL, so a migration wave can be gated automatically.

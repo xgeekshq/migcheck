@@ -297,7 +297,9 @@ Cutover: True for every tier and dependency.
 Look at: RemoteAddress and RemotePort = who this VM is talking to right now.
 Azure  : the same peers as AVS for tiers inside the test. Peers outside the test
          (domain controllers, other apps) disappear: that is expected.
-Cutover: every outbound peer AVS had. Inbound clients may take a while to come back.
+Cutover: every outbound peer on a private address AVS had. Internet peers (updates,
+         certificate checks, CDNs) come and go by the minute. Inbound clients
+         may take a while to come back.
 
 
 22. BLOCKED OUTBOUND ATTEMPTS
@@ -334,8 +336,8 @@ Azure  : same shares. Users from the domain cannot open them in the test: expect
 SECURITY
 ========
 
-25. DOMAIN DEPENDENCY (EXPECTED FAILURE)
-----------------------------------------
+25. DOMAIN DEPENDENCY
+---------------------
     nltest "/sc_query:$((Get-CimInstance Win32_ComputerSystem).Domain)" 2>&1
 
 Look at: the Status line.
